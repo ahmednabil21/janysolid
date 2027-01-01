@@ -131,6 +131,8 @@ NOISE_NAME_VALUES = {
     "تمت المشاركة من", "مدفوعات سريعة وآمنة للجميع",
     "اسم التاجر", "طريقة الدفع", "تفاصيل الحركة", "مشاركة",
     "رقم الجهاز", "رقم التاجر", "رقم الإيصال", "رمز الحركة",
+    "اسم الدافع", "رقم طلب التاجر", "نوع عملية الشراء",
+    "مشتريات داخل المتجر", "تم بنجاح",
 }
 
 
@@ -154,6 +156,13 @@ def looks_like_account_or_label(value):
     if value.startswith("رقم الحساب"):
         return True
     if re.fullmatch(r"[\d\s]+", value):
+        return True
+    if any(token in value for token in NOISE_NAME_VALUES):
+        return True
+    if any(token in value for token in [
+        "طريقة الدفع", "حساب التوفير", "اسم التاجر", "اسم الدافع",
+        "نوع عملية", "رقم الحركة", "الوقت والتاريخ", "مشتريات",
+    ]):
         return True
     return False
 
@@ -330,7 +339,8 @@ def append_wrapped_transaction_suffix(lines, transaction_id):
 AMOUNT_TOKEN = r"\d{1,3}(?:\s*,\s*\d{3})+(?:\.\d{1,3})?|\d{4,7}(?:\.\d{1,3})?"
 POS_SKIP_LINES = {
     "بيع", "مقبولة", "contactless", "visa", "mastercard", "qi",
-    "تم إرسال المبلغ", "تم ارسال المبلغ",
+    "تم إرسال المبلغ", "تم ارسال المبلغ", "تم بنجاح",
+    "مشتريات داخل المتجر", "نوع عملية الشراء",
 }
 
 
@@ -388,12 +398,43 @@ def pick_amount(text, crop_section=""):
     return amounts[0] if amounts else ""
 
 
-def is_merchant_receipt(text):
+def is_pos_receipt(text):
     low = text.lower()
     return any(token in low for token in [
-        "اسم التاجر", "contactless", "iqd", "رقم الجهاز", "رقم التاجر", "مقبولة",
-        "visa", "mastercard", "mosterc", "بيع",
+        "contactless", "iqd", "رقم الجهاز", "رقم التاجر", "مقبولة",
+        "visa", "mastercard", "mosterc",
     ])
+
+
+def is_merchant_receipt(text):
+    low = text.lower()
+    return is_pos_receipt(text) or any(token in low for token in [
+        "اسم التاجر", "اسم الدافع", "تم بنجاح", "بيع",
+    ])
+
+
+def clean_masked_payer_name(value):
+    value = clean_value(value or "")
+    if not value or "superqi" in value.lower():
+        return ""
+    value = re.sub(r"[*•·]+", " ", value)
+    value = re.sub(r"[A-Za-z0-9_]+", " ", value)
+    value = clean_value(value)
+    arabic = re.findall(r"[\u0600-\u06FF]+", value)
+    if not arabic:
+        return ""
+    cleaned = " ".join(arabic)
+    if "*" in (value or "") and len(arabic) < 2:
+        return ""
+    if not plausible_person_or_merchant(cleaned):
+        return ""
+    return cleaned
+
+
+def labeled_field_value(lines, labels):
+    value = find_after_label(lines, labels)
+    value = re.sub(r"^[\|\.\-:]+", "", value).strip()
+    return value
 
 
 def extract_pos_merchant(lines):
@@ -407,6 +448,8 @@ def extract_pos_merchant(lines):
             continue
         if re.search(r"[A-Za-z]", value) and "شركة" not in value:
             continue
+        if any(token in value for token in ["نوع عملية", "مشتريات", "طريقة الدفع", "اسم الدافع"]):
+            continue
         words = [w for w in value.split() if w]
         if 2 <= len(words) <= 6 and re.search(r"[\u0600-\u06FF]", value):
             if value not in NOISE_NAME_VALUES and plausible_person_or_merchant(value):
@@ -414,6 +457,28 @@ def extract_pos_merchant(lines):
     if not found:
         return ""
     return max(found, key=lambda name: (len(name.split()), len(name), found.count(name)))
+
+
+def normalize_receipt_date(value):
+    value = (value or "").strip()
+    match = re.fullmatch(r"(\d{1,2})([-/])(\d{1,2})\2(\d{2,4})", value)
+    if not match:
+        return value if re.search(r"20\d{2}", value) else ""
+    day, sep, month, year = match.groups()
+    original_year = year
+    if len(year) == 2:
+        year = "20" + year
+    elif year.startswith("26"):
+        year = "20" + year[2:]
+    try:
+        day_n, month_n, year_n = int(day), int(month), int(year)
+    except ValueError:
+        return ""
+    if not (1 <= day_n <= 31 and 1 <= month_n <= 12 and 2020 <= year_n <= 2035):
+        return ""
+    if year != original_year:
+        return f"{day}{sep}{month}{sep}{year}"
+    return value
 
 
 def extract_fields(text):
@@ -436,56 +501,71 @@ def extract_fields(text):
         amount = found[0] if found else ""
 
     merchant_receipt = is_merchant_receipt(raw_text)
+    pos_receipt = is_pos_receipt(raw_text)
     sender_name, receiver_name = ("", "")
     if not merchant_receipt:
         sender_name, receiver_name = extract_superqi_names(lines)
+    labeled_merchant = labeled_field_value(lines, [
+        "merchant name", "اسم التاجر", "اسم المستفيد",
+        "إلى", "الى", "to merchant", "beneficiary"
+    ])
+    labeled_merchant = clean_masked_latin_name(labeled_merchant) or labeled_merchant
+    if not receiver_name and plausible_person_or_merchant(labeled_merchant):
+        receiver_name = labeled_merchant
     if not receiver_name:
         company = re.search(r"(شركة\s+[\u0600-\u06FF\s]{3,40})", joined)
         if company:
             receiver_name = clean_value(company.group(1))
-    if not receiver_name:
-        labeled_receiver = find_after_label(lines, [
-            "merchant name", "اسم التاجر", "اسم المستفيد",
-            "إلى", "الى", "to merchant", "beneficiary"
-        ])
-        labeled_receiver = re.sub(r"^[\|\.\-:]+", "", labeled_receiver).strip()
-        labeled_receiver = clean_masked_latin_name(labeled_receiver) or labeled_receiver
-        if plausible_person_or_merchant(labeled_receiver):
-            receiver_name = labeled_receiver
-    if not receiver_name and merchant_receipt:
+    if not receiver_name and pos_receipt:
         receiver_name = extract_pos_merchant(lines)
-    if not sender_name and not merchant_receipt:
-        sender_name = find_after_label(lines, [
-            "sender name", "from name", "payer name", "اسم الدافع",
-            "اسم المرسل", "اسم المحول", "اسم المحوّل", "من"
-        ])
+    labeled_payer = labeled_field_value(lines, [
+        "sender name", "from name", "payer name", "اسم الدافع",
+        "اسم المرسل", "اسم المحول", "اسم المحوّل", "من"
+    ])
+    if not sender_name:
+        sender_name = clean_masked_payer_name(labeled_payer) or labeled_payer
+    if sender_name and not plausible_person_or_merchant(sender_name):
+        sender_name = clean_masked_payer_name(sender_name)
 
     # إزالة أرقام الحساب التي قد تأتي بعد اسم المرسل/المستلم
     sender_name = re.sub(r"\s+رقم الحساب.*$", "", sender_name).strip()
     receiver_name = re.sub(r"\s+رقم الحساب.*$", "", receiver_name).strip()
     if looks_like_account_or_label(receiver_name) or not plausible_person_or_merchant(receiver_name):
         receiver_name = ""
-    if looks_like_account_or_label(sender_name) or (sender_name and not plausible_person_or_merchant(sender_name)):
+    if looks_like_account_or_label(sender_name):
+        sender_name = ""
+    elif sender_name and not plausible_person_or_merchant(sender_name):
+        sender_name = clean_masked_payer_name(sender_name)
+    if "اسم الدافع" in joined and sender_name and len(sender_name.split()) < 3:
         sender_name = ""
 
     # تاريخ الوصل قد يأتي بصيغة 30/12/2026 أو 30/12/2026, 9:35 PM
     date_patterns = [
         r"\b(20\d{2}[-/]\d{1,2}[-/]\d{1,2})\b",
-        r"\b(\d{1,2}[-/]\d{1,2}[-/](?:20)?\d{2})\b",
+        r"\b(\d{1,2}[-/]\d{1,2}[-/]\d{2,4})\b",
         r"\b(\d{1,2}\s+[A-Za-z]{3,9}\s+20\d{2})\b"
     ]
     transfer_date = ""
     for pattern in date_patterns:
         m = re.search(pattern, normalized, re.I)
         if m:
-            transfer_date = m.group(1)
-            break
+            transfer_date = normalize_receipt_date(m.group(1))
+            if transfer_date:
+                break
 
     time_match = re.search(
         r"\b(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?\s*(?:AM|PM)?\b",
         normalized, re.I
     )
-    transfer_time = time_match.group(0) if time_match else ""
+    transfer_time = time_match.group(0).strip() if time_match else ""
+    if transfer_time and not re.search(r"(AM|PM)$", transfer_time, re.I):
+        suffix = re.search(
+            rf"{re.escape(transfer_time)}\s*(AM|PM)\b",
+            normalized,
+            re.I,
+        )
+        if suffix:
+            transfer_time = f"{transfer_time} {suffix.group(1).upper()}"
 
     # حقل قاعدة البيانات الحالي merchant_name يستخدم للمستلم أو التاجر.
     return {
@@ -498,11 +578,23 @@ def extract_fields(text):
     }
 
 
+def limit_bgr_size(bgr, max_width=1600):
+    height, width = bgr.shape[:2]
+    if width <= max_width:
+        return bgr
+    scale = max_width / width
+    return cv2.resize(
+        bgr,
+        (max_width, max(1, int(height * scale))),
+        interpolation=cv2.INTER_AREA,
+    )
+
+
 def load_bgr(image_path):
     with Image.open(image_path) as original:
         image = ImageOps.exif_transpose(original).convert("RGB")
     rgb = np.array(image)
-    return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    return limit_bgr_size(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
 
 
 def upscale_gray(gray, min_width=1500):
@@ -510,6 +602,17 @@ def upscale_gray(gray, min_width=1500):
         return gray
     scale = min(3.0, min_width / gray.shape[1])
     return cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+
+
+def resize_for_ocr(gray, max_width=1600, min_width=1200):
+    width = gray.shape[1]
+    if width > max_width:
+        scale = max_width / width
+        return cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    if width < min_width:
+        scale = min(2.4, min_width / width)
+        return cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    return gray
 
 
 def local_std(gray, k=21):
@@ -565,6 +668,31 @@ def ocr_array(image, psm=6, lang="eng+ara"):
     )
 
 
+def ocr_digits(image, psm=6):
+    return pytesseract.image_to_string(
+        image,
+        lang="eng",
+        config=f"--oem 1 --psm {psm} -c tessedit_char_whitelist=0123456789",
+    )
+
+
+def refine_pos_transaction_id(prep, current=""):
+    clahe = prep["clahe"]
+    height, width = prep["height"], prep["width"]
+    crop = clahe[int(height * 0.62):int(height * 0.82), int(width * 0.08):int(width * 0.95)]
+    if crop.size == 0:
+        return current
+    candidates = []
+    for scale in (2.2, 3.0):
+        resized = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+        compacted = compact_digit_groups(ocr_digits(resized))
+        for item in re.findall(r"\d{12,16}", compacted):
+            candidates.append(item[:12])
+    if not candidates:
+        return current
+    return sorted(set(candidates), key=lambda item: (-candidates.count(item), item))[0]
+
+
 def ocr_amount_bands(gray):
     h, w = gray.shape
     bands = [(0.16, 0.42), (0.34, 0.62)]
@@ -580,7 +708,7 @@ def ocr_amount_bands(gray):
     return "\n".join(texts)
 
 
-def collect_ocr_texts(image_path):
+def prepare_fallback_images(image_path):
     original = load_bgr(image_path)
     bgr = crop_receipt_document(original)
     paper_receipt = bgr.shape != original.shape
@@ -596,46 +724,65 @@ def collect_ocr_texts(image_path):
     adaptive = cv2.adaptiveThreshold(
         clahe, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 35, 11
     )
+    return {
+        "gray": gray,
+        "clahe": clahe,
+        "adaptive": adaptive,
+        "paper_receipt": paper_receipt,
+        "height": clahe.shape[0],
+        "width": clahe.shape[1],
+    }
 
-    texts = [
-        ocr_array(clahe, 6),
-        ocr_array(clahe, 4),
-        ocr_array(adaptive, 6),
-    ]
-    h, w = clahe.shape
+
+def iter_primary_ocr_texts(prep):
+    clahe = prep["clahe"]
+    yield ocr_array(clahe, 6)
+    yield ocr_array(clahe, 4)
+    yield ocr_array(prep["adaptive"], 6)
+    h, w = prep["height"], prep["width"]
     bottom = clahe[int(h * 0.55):int(h * 0.95), int(w * 0.08):int(w * 0.92)]
     if bottom.size:
         bottom = cv2.resize(bottom, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
-        texts.append(ocr_array(bottom, 6))
+        yield ocr_array(bottom, 6)
 
+
+def iter_pos_ocr_texts(prep):
     # إيصال POS الورقي فيه حبيبات طباعة؛ التنعيم الثنائي يساعد قراءة الأرقام
-    if paper_receipt:
-        bilateral = cv2.bilateralFilter(gray, 9, 40, 40)
-        bilat_clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(bilateral)
-        texts.append(ocr_array(bilat_clahe, 6))
-        for source in (clahe, bilat_clahe):
-            merchant = source[int(h * 0.10):int(h * 0.30), int(w * 0.08):int(w * 0.92)]
-            ids = source[int(h * 0.58):int(h * 0.92), int(w * 0.08):int(w * 0.95)]
-            if merchant.size:
-                merchant = cv2.resize(merchant, None, fx=2.4, fy=2.4, interpolation=cv2.INTER_CUBIC)
-                texts.append(ocr_array(merchant, 6))
-                texts.append(ocr_array(merchant, 4))
-            if ids.size:
-                ids = cv2.resize(ids, None, fx=2.2, fy=2.2, interpolation=cv2.INTER_CUBIC)
-                texts.append(ocr_array(ids, 6, "eng+ara"))
-                texts.append(ocr_array(ids, 6, "eng"))
-        # قراءات إضافية لسطر رقم الحركة بعد تنعيم حبيبات الورق
-        id_band = bilat_clahe[int(h * 0.58):int(h * 0.90), int(w * 0.08):int(w * 0.95)]
-        if id_band.size:
-            if id_band.shape[1] < 1400:
-                id_band = cv2.resize(id_band, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
-            texts.append(ocr_array(id_band, 6, "eng"))
-        tight_ids = clahe[int(h * 0.64):int(h * 0.86), int(w * 0.08):int(w * 0.95)]
-        if tight_ids.size:
-            tight_ids = cv2.resize(tight_ids, None, fx=2.8, fy=2.8, interpolation=cv2.INTER_CUBIC)
-            texts.append(ocr_array(tight_ids, 6, "eng"))
+    gray = prep["gray"]
+    clahe = prep["clahe"]
+    h, w = prep["height"], prep["width"]
+    bilateral = cv2.bilateralFilter(gray, 9, 40, 40)
+    bilat_clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(bilateral)
+    yield ocr_array(bilat_clahe, 6)
+    for source in (clahe, bilat_clahe):
+        merchant = source[int(h * 0.10):int(h * 0.30), int(w * 0.08):int(w * 0.92)]
+        ids = source[int(h * 0.58):int(h * 0.92), int(w * 0.08):int(w * 0.95)]
+        if merchant.size:
+            merchant = cv2.resize(merchant, None, fx=2.4, fy=2.4, interpolation=cv2.INTER_CUBIC)
+            yield ocr_array(merchant, 6)
+            yield ocr_array(merchant, 4)
+        if ids.size:
+            ids = cv2.resize(ids, None, fx=2.2, fy=2.2, interpolation=cv2.INTER_CUBIC)
+            yield ocr_array(ids, 6, "eng+ara")
+            yield ocr_array(ids, 6, "eng")
+    # قراءات إضافية لسطر رقم الحركة بعد تنعيم حبيبات الورق
+    id_band = bilat_clahe[int(h * 0.58):int(h * 0.90), int(w * 0.08):int(w * 0.95)]
+    if id_band.size:
+        if id_band.shape[1] < 1400:
+            id_band = cv2.resize(id_band, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+        yield ocr_array(id_band, 6, "eng")
+    tight_ids = clahe[int(h * 0.64):int(h * 0.86), int(w * 0.08):int(w * 0.95)]
+    if tight_ids.size:
+        tight_ids = cv2.resize(tight_ids, None, fx=2.8, fy=2.8, interpolation=cv2.INTER_CUBIC)
+        yield ocr_array(tight_ids, 6, "eng")
 
-    amount_text = ocr_amount_bands(clahe)
+
+def collect_ocr_texts(image_path):
+    prep = prepare_fallback_images(image_path)
+    texts = list(iter_primary_ocr_texts(prep))
+    if prep["paper_receipt"]:
+        texts.extend(iter_pos_ocr_texts(prep))
+    amount_text = ocr_amount_bands(prep["clahe"])
     return texts, amount_text
 
 
@@ -688,9 +835,25 @@ def merge_fields(candidates):
                 arabic_merchants.count(name),
             ),
         )
+    arabic_senders = [
+        fields.get("sender_name") for fields in ranked
+        if plausible_person_or_merchant(fields.get("sender_name"))
+        and re.search(r"[\u0600-\u06FF]", fields.get("sender_name") or "")
+    ]
+    if arabic_senders:
+        merged["sender_name"] = max(
+            set(arabic_senders),
+            key=lambda name: (
+                arabic_senders.count(name),
+                len(name.split()),
+                len(name),
+            ),
+        )
     for fields in ranked:
         for key, value in fields.items():
             if key == "merchant_name" and merged["merchant_name"]:
+                continue
+            if key == "sender_name" and merged["sender_name"]:
                 continue
             if key in {"sender_name", "merchant_name"} and not plausible_person_or_merchant(value):
                 continue
@@ -724,7 +887,10 @@ def legacy_ocr(image_path):
     with Image.open(image_path) as original:
         image = ImageOps.exif_transpose(original).convert("RGB")
 
-    if image.width < 1500:
+    if image.width > 1600:
+        scale = 1600 / image.width
+        image = image.resize((1600, max(1, int(image.height * scale))))
+    elif image.width < 1500:
         scale = min(3.0, 1800 / image.width)
         image = image.resize((int(image.width * scale), int(image.height * scale)))
 
@@ -772,18 +938,15 @@ def pick_best_transaction_id(candidates, blob, current=""):
     ids.extend(harvested)
     current_digits = re.sub(r"\D", "", current or "")
 
-    superqi = [item for item in ids if len(item) >= 25 or (len(item) >= 20 and item.startswith("20"))]
+    superqi = [item for item in ids if item.startswith("20") and len(item) >= 20]
     if superqi:
         existing = [
             re.sub(r"\D", "", fields.get("transaction_id") or "")
             for fields in candidates
         ]
-        existing = [item for item in existing if len(item) >= 20]
-        if len(current_digits) >= 20:
-            return current_digits
-        if existing:
-            return max(existing, key=len)
-        return max(superqi, key=len)
+        existing = [item for item in existing if item.startswith("20") and len(item) >= 20]
+        pool = existing or superqi
+        return sorted(set(pool), key=lambda item: (-pool.count(item), abs(len(item) - 35), -len(item)))[0]
 
     twelve = [item for item in ids if len(item) == 12]
     if twelve:
@@ -791,21 +954,31 @@ def pick_best_transaction_id(candidates, blob, current=""):
     return current_digits or current
 
 
-def read_receipt(image_path):
-    texts, amount_text = collect_ocr_texts(image_path)
-    prepared = [legacy_ocr(image_path)]
-    prepared.extend(text + "\nAMOUNT_CROP: " + amount_text for text in texts)
-    merged_text = prepared[0] + "\n" + "\n".join(texts) + "\nAMOUNT_CROP: " + amount_text
+def merge_ocr_results(texts, amount_text=""):
+    prepared = [text + "\nAMOUNT_CROP: " + amount_text for text in texts]
+    merged_text = "\n".join(texts) + "\nAMOUNT_CROP: " + amount_text
     extracted = [extract_fields(text) for text in prepared]
     extracted.append(extract_fields(merged_text))
     merged_fields = merge_fields(extracted)
     voted = comma_amounts(merged_text)
     if voted:
         merged_fields["amount"] = sorted(set(voted), key=lambda item: (-voted.count(item), len(item)))[0]
+    voted_dates = [fields.get("transfer_date") for fields in extracted if fields.get("transfer_date")]
+    if voted_dates:
+        merged_fields["transfer_date"] = sorted(
+            set(voted_dates), key=lambda item: (-voted_dates.count(item), item)
+        )[0]
     merged_fields["transaction_id"] = pick_best_transaction_id(
         extracted, merged_text, merged_fields.get("transaction_id") or ""
     )
-    if is_merchant_receipt(merged_text) or any(is_merchant_receipt(text) for text in prepared):
+    transfer_time = merged_fields.get("transfer_time") or ""
+    if transfer_time and not re.search(r"(AM|PM)$", transfer_time, re.I):
+        if re.search(rf"{re.escape(transfer_time)}\s*PM\b", merged_text, re.I) or (
+            "PM" in merged_text and not re.search(r"\b(?:1[3-9]|2[0-3]):[0-5]\d\b", transfer_time)
+        ):
+            if re.search(r"\bPM\b", merged_text, re.I):
+                merged_fields["transfer_time"] = f"{transfer_time} PM"
+    if is_pos_receipt(merged_text) or any(is_pos_receipt(text) for text in prepared):
         merged_fields["sender_name"] = ""
         pos_merchants = [
             extract_pos_merchant([clean_value(x) for x in text.split("AMOUNT_CROP:")[0].splitlines() if clean_value(x)])
@@ -817,11 +990,127 @@ def read_receipt(image_path):
                 set(pos_merchants),
                 key=lambda name: (len(name.split()), len(name), pos_merchants.count(name)),
             )
+    if "اسم الدافع" in merged_text:
+        sender = merged_fields.get("sender_name") or ""
+        if (
+            not sender
+            or looks_like_account_or_label(sender)
+            or len(sender.split()) < 3
+            or any(token in sender for token in ["طريقة", "حساب", "تاجر", "دفع", "متجر"])
+        ):
+            merged_fields["sender_name"] = ""
     if not merged_fields["merchant_name"]:
         company = re.search(r"(شركة\s+[\u0600-\u06FF\s]{3,40})", merged_text)
         if company:
             merged_fields["merchant_name"] = clean_value(company.group(1))
+    labeled_merchant = labeled_field_value(
+        [clean_value(x) for x in merged_text.split("AMOUNT_CROP:")[0].splitlines() if clean_value(x)],
+        ["اسم التاجر"],
+    )
+    if plausible_person_or_merchant(labeled_merchant):
+        merged_fields["merchant_name"] = labeled_merchant
     return merged_text, merged_fields
+
+
+def receipt_fields_ready(fields, text="", paper_receipt=False, glare=False):
+    amount = fields.get("amount") or ""
+    if "," not in amount or not fields.get("transfer_date"):
+        return False
+    if not fields.get("merchant_name") and not fields.get("sender_name"):
+        return False
+    if paper_receipt and not fields.get("transaction_id"):
+        return False
+    if glare and not fields.get("merchant_name"):
+        return False
+    transfer_like = any(token in (text or "") for token in ["تم إرسال المبلغ", "تم ارسال المبلغ", "رقم الحساب"])
+    if transfer_like and not fields.get("sender_name"):
+        return False
+    if not fields.get("transfer_time"):
+        return False
+    return True
+
+
+def prepare_receipt_gray(image_path):
+    original = load_bgr(image_path)
+    bgr = crop_receipt_document(original)
+    paper_receipt = bgr.shape != original.shape
+    gray_preview = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    glare_ratio = float((gray_preview > 230).mean())
+    glare = 0.006 < glare_ratio < 0.08 and float(gray_preview.mean()) < 200
+    if glare:
+        bgr = reduce_glare(bgr)
+    gray = resize_for_ocr(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY))
+    screenshot = (not paper_receipt) and float(np.mean(gray)) > 185
+    return gray, paper_receipt, glare, screenshot
+
+
+def finalize_merged_fields(merged_text, merged_fields, prep=None, paper_receipt=False):
+    if merged_fields.get("amount") and "," not in merged_fields["amount"]:
+        voted = comma_amounts(merged_text)
+        if voted:
+            merged_fields["amount"] = sorted(set(voted), key=lambda item: (-voted.count(item), len(item)))[0]
+    if paper_receipt and prep is not None:
+        refined = refine_pos_transaction_id(prep, merged_fields.get("transaction_id") or "")
+        if refined:
+            merged_fields["transaction_id"] = refined
+    return merged_text, merged_fields
+
+
+def read_receipt(image_path):
+    gray, paper_receipt, glare, screenshot = prepare_receipt_gray(image_path)
+    texts = []
+    amount_text = ""
+    if not paper_receipt:
+        clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8)).apply(gray)
+        texts = [ocr_array(gray, 6), ocr_array(clahe, 6)]
+        merged_text, merged_fields = merge_ocr_results(texts)
+        transfer_like = any(
+            token in merged_text for token in ["تم إرسال المبلغ", "تم ارسال المبلغ", "رقم الحساب"]
+        )
+        if transfer_like and not merged_fields.get("sender_name"):
+            texts.append(ocr_array(gray, 4))
+            merged_text, merged_fields = merge_ocr_results(texts)
+            if not merged_fields.get("sender_name"):
+                h, w = gray.shape
+                names_crop = gray[int(h * 0.32):int(h * 0.75), :]
+                if names_crop.size:
+                    texts.append(ocr_array(names_crop, 6))
+                    merged_text, merged_fields = merge_ocr_results(texts)
+        if receipt_fields_ready(merged_fields, merged_text, paper_receipt, glare):
+            return finalize_merged_fields(merged_text, merged_fields, paper_receipt=paper_receipt)
+
+    # المسار الأثقل يُستخدم فقط إذا بقيت حقول ناقصة، ويتوقف فور اكتمالها
+    prep = prepare_fallback_images(image_path)
+    paper_receipt = paper_receipt or prep["paper_receipt"]
+
+    def current_result():
+        merged_text, merged_fields = merge_ocr_results(texts, amount_text)
+        ready = receipt_fields_ready(merged_fields, merged_text, paper_receipt, glare)
+        return merged_text, merged_fields, ready
+
+    for text in iter_primary_ocr_texts(prep):
+        texts.append(text)
+        merged_text, merged_fields, ready = current_result()
+        if ready:
+            return finalize_merged_fields(merged_text, merged_fields, prep, paper_receipt)
+
+    merged_text, merged_fields, ready = current_result()
+    if not ready or "," not in (merged_fields.get("amount") or ""):
+        amount_text = ocr_amount_bands(prep["clahe"])
+        merged_text, merged_fields, ready = current_result()
+        if ready:
+            return finalize_merged_fields(merged_text, merged_fields, prep, paper_receipt)
+
+    if paper_receipt:
+        for text in iter_pos_ocr_texts(prep):
+            texts.append(text)
+            merged_text, merged_fields, ready = current_result()
+            if ready:
+                return finalize_merged_fields(merged_text, merged_fields, prep, paper_receipt)
+
+    texts.append(legacy_ocr(image_path))
+    merged_text, merged_fields, _ = current_result()
+    return finalize_merged_fields(merged_text, merged_fields, prep, paper_receipt)
 
 
 def run_ocr(image_path):
